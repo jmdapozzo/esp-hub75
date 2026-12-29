@@ -88,6 +88,9 @@ Less common drivers (MBI5124, DP3246) may need specific init.
 Try: MBI5124 (requires clk_phase_inverted=true)
 ```
 
+If the chips on the back of the panel are marked FM6373 or FM6373D, no BCM driver works: the
+image shows 16-pixel-wide blocks or nothing at all. Use the [FM6373 driver](FM6373.md).
+
 ---
 
 ### Scrambled / Garbled Display

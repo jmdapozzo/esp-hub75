@@ -17,6 +17,9 @@ Comprehensive technical documentation for the HUB75 RGB LED Matrix Driver for ES
 - **[PLATFORMS.md](PLATFORMS.md)** - Platform-specific details (GDMA, I2S, PARLIO)
 - **[COLOR_GAMMA.md](COLOR_GAMMA.md)** - Color correction, gamma curves, bit depth, brightness system
 
+### S-PWM Panels
+- **[FM6373.md](FM6373.md)** - FM6373 / FM6373D panels: setup, bring-up, frame format ([source documents](fm6373/README.md))
+
 ### Multi-Panel Displays
 - **[MULTI_PANEL.md](MULTI_PANEL.md)** - Panel layouts, coordinate remapping, serpentine vs zigzag
 

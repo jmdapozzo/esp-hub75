@@ -125,7 +125,7 @@ GdmaDma::GdmaDma(const Hub75Config &config)
 
 GdmaDma::~GdmaDma() { GdmaDma::shutdown(); }
 
-bool GdmaDma::init() {
+bool GdmaDma::init_peripheral() {
   ESP_LOGI(TAG, "Initializing LCD_CAM peripheral with GDMA...");
   ESP_LOGI(TAG, "Pin config: R1=%d G1=%d B1=%d R2=%d G2=%d B2=%d", config_.pins.r1, config_.pins.g1, config_.pins.b1,
            config_.pins.r2, config_.pins.g2, config_.pins.b2);
@@ -207,6 +207,14 @@ bool GdmaDma::init() {
   LCD_CAM.lcd_user.lcd_dout = 1;         // Enable data out
   LCD_CAM.lcd_user.lcd_update = 1;       // Update registers
   LCD_CAM.lcd_misc.lcd_afifo_reset = 1;  // Reset LCD TX FIFO
+
+  return true;
+}
+
+bool GdmaDma::init() {
+  if (!init_peripheral()) {
+    return false;
+  }
 
   // Note: No EOF callback needed with descriptor-chain approach
   // The descriptor chain encodes all timing via repetition counts
@@ -475,20 +483,24 @@ void GdmaDma::start_transfer() {
   ESP_LOGI(TAG, "  Descriptor count: %zu", descriptor_count_);
   ESP_LOGI(TAG, "  Rows: %d, Bits: %d", num_rows_, bit_depth_);
 
+  start_engine(&descriptors_[front_idx_][0]);
+
+  ESP_LOGI(TAG, "Descriptor-chain DMA transfer started - running continuously");
+}
+
+void GdmaDma::start_engine(const dma_descriptor_t *first) {
   // Prime LCD registers
   LCD_CAM.lcd_user.lcd_update = 1;
   esp_rom_delay_us(10);
 
   // Start GDMA transfer from first descriptor in chain (front buffer)
-  gdma_start(dma_chan_, (intptr_t) &descriptors_[front_idx_][0]);
+  gdma_start(dma_chan_, (intptr_t) first);
 
   // Delay before starting LCD
   esp_rom_delay_us(100);
 
   // Start LCD engine (will run continuously via descriptor loop)
   LCD_CAM.lcd_user.lcd_start = 1;
-
-  ESP_LOGI(TAG, "Descriptor-chain DMA transfer started - running continuously");
 }
 
 void GdmaDma::stop_transfer() {

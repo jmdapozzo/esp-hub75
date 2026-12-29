@@ -16,6 +16,7 @@
 // Include platform-specific DMA implementation
 #ifdef CONFIG_IDF_TARGET_ESP32S3
 #include "../platforms/gdma/gdma_dma.h"
+#include "../platforms/gdma/fm6373_dma.h"
 #elif defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2)
 #include "../platforms/i2s/i2s_dma.h"
 #elif defined(CONFIG_IDF_TARGET_ESP32P4)
@@ -43,6 +44,16 @@ using PlatformDMAImpl = ParlioDma;
 #elif defined(CONFIG_IDF_TARGET_ESP32C6)
 using PlatformDMAImpl = ParlioStreamDma;
 #endif
+
+static PlatformDma *create_platform_dma(const Hub75Config &config) {
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+  // S-PWM chips take whole grayscale frames instead of BCM bit planes
+  if (config.shift_driver == Hub75ShiftDriver::FM6373) {
+    return new Fm6373Dma(config);
+  }
+#endif
+  return new PlatformDMAImpl(config);
+}
 
 // ============================================================================
 // Constructor / Destructor
@@ -138,7 +149,7 @@ bool Hub75Driver::begin() {
   }
 
   // Create platform-specific DMA implementation
-  dma_ = new PlatformDMAImpl(config_);
+  dma_ = create_platform_dma(config_);
   if (!dma_ || !dma_->init()) {
     ESP_LOGE(TAG, "Failed to initialize DMA engine");
     return false;

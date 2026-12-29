@@ -16,6 +16,7 @@ ESP32-C6 uses a [streaming backend](docs/C6_STREAMING.md) with compact pixel sto
 - ✅ **BCM timing** - Descriptor duplication (GDMA/I2S) or buffer padding (PARLIO)
 - ✅ **Scan pattern support** - 1/4, 1/8, 1/16, 1/32 scan panels with coordinate remapping
 - ✅ **Shift driver initialization** - FM6126A/ICN2038S, FM6124, MBI5124, DP3246
+- ✅ **S-PWM panels** - [FM6373](docs/FM6373.md) built-in grayscale drivers (ESP32-S3)
 - ✅ **Multi-panel layouts** - Serpentine and zigzag chaining for M×N grids
   - Serpentine: Alternate rows upside down (saves cable length)
   - Zigzag: All panels upright (longer cables)

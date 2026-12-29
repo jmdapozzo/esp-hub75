@@ -33,3 +33,5 @@ Thumbs.db
 # Documentation build
 docs/_build/
 test/host/bitplane_test
+test/host/fm6373_test
+test/host/fm6373_test_wide

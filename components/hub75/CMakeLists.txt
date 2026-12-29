@@ -44,6 +44,7 @@ idf_component_register(
         "src/platforms/platform_dma.cpp"
         "src/drivers/fm6126a.cpp"
         "src/drivers/dp3246.cpp"
+        "src/drivers/fm6373.cpp"
         # Platform-specific sources added conditionally below
     INCLUDE_DIRS
         "include"
@@ -60,6 +61,7 @@ if(CONFIG_IDF_TARGET_ESP32 OR CONFIG_IDF_TARGET_ESP32S2)
 elseif(CONFIG_IDF_TARGET_ESP32S3)
     target_sources(${COMPONENT_LIB} PRIVATE
         "src/platforms/gdma/gdma_dma.cpp"
+        "src/platforms/gdma/fm6373_dma.cpp"
     )
 elseif(CONFIG_IDF_TARGET_ESP32P4)
     # PARLIO hardware loop transmission

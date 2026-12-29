@@ -41,6 +41,7 @@ enum class Hub75ColorOrder {
  * visual artifacts or instability, try reducing the clock speed.
  */
 enum class Hub75ClockSpeed : uint32_t {
+  HZ_1M = 1000000,  // FM6373 bring-up only: too slow for BCM panels
   HZ_8M = 8000000,
   HZ_10M = 10000000,
   HZ_16M = 16000000,
@@ -113,7 +114,8 @@ enum class Hub75ShiftDriver {
   ICN2038S,  // Alias for FM6126A
   FM6124,    // FM6124 family
   MBI5124,   // MBI5124 (requires clk_phase_inverted)
-  DP3246     // DP3246 (special timing requirements)
+  DP3246,    // DP3246 (special timing requirements)
+  FM6373     // FM6373 / FM6373D S-PWM driver with built-in grayscale (ESP32-S3 only, 32-pixel-high 1/8 scan panels)
 };
 
 /**

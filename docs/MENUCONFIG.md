@@ -116,6 +116,7 @@ The segment width and flags are only shown when a scan rate or a non-standard wi
   - `DRIVER_FM6124` - FM6124 family
   - `DRIVER_MBI5124` - MBI5124 (requires inverted clock)
   - `DRIVER_DP3246` - DP3246 panels
+  - `DRIVER_FM6373` - FM6373 / FM6373D S-PWM panels (ESP32-S3 only, see [FM6373.md](FM6373.md))
 - **Troubleshooting**: Try FM6126A if panel doesn't light up with GENERIC
 
 ### HUB75_BIT_DEPTH

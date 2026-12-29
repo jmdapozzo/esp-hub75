@@ -105,6 +105,15 @@ esp_err_t DriverInit::initialize(const Hub75Config &config) {
       ESP_LOGW(TAG, "MBI5124: Ensure clk_phase_inverted is set to true");
       return ESP_OK;
 
+    case Hub75ShiftDriver::FM6373:
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+      fm6373_init(config.pins);
+      return ESP_OK;
+#else
+      ESP_LOGE(TAG, "FM6373 is only supported on ESP32-S3");
+      return ESP_ERR_NOT_SUPPORTED;
+#endif
+
     default:
       ESP_LOGW(TAG, "Unknown shift driver: %d", (int) config.shift_driver);
       return ESP_ERR_NOT_SUPPORTED;

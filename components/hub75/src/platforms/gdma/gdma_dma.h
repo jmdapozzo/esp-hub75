@@ -112,6 +112,17 @@ class GdmaDma : public PlatformDma {
     size_t buffer_size;  // Total size in bytes
   };
 
+ protected:
+  // Shared with Fm6373Dma, which streams a different frame format through the same peripherals
+
+  // Set up LCD_CAM, the GPIO routing and the GDMA channel (no buffers, no transfer)
+  bool init_peripheral();
+
+  // Start streaming from a descriptor chain
+  void start_engine(const dma_descriptor_t *first);
+
+  uint32_t actual_clock_hz() const { return actual_clock_hz_; }
+
  private:
   void configure_lcd_clock();
   void configure_lcd_mode();

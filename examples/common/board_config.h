@@ -68,6 +68,8 @@ static inline Hub75Config getMenuConfigSettings() {
   config.shift_driver = Hub75ShiftDriver::MBI5124;
 #elif defined(CONFIG_HUB75_DRIVER_DP3246)
   config.shift_driver = Hub75ShiftDriver::DP3246;
+#elif defined(CONFIG_HUB75_DRIVER_FM6373)
+  config.shift_driver = Hub75ShiftDriver::FM6373;
 #endif
 
   // Row decoder
@@ -229,7 +231,9 @@ static inline Hub75Config getMenuConfigSettings() {
   // Or CMake override: -DHUB75_BIT_DEPTH=10 -DHUB75_GAMMA_MODE=0
 
   // Clock speed (see docs/PLATFORMS.md for actual frequencies)
-#if defined(CONFIG_HUB75_CLK_8MHZ)
+#if defined(CONFIG_HUB75_CLK_1MHZ)
+  config.output_clock_speed = Hub75ClockSpeed::HZ_1M;
+#elif defined(CONFIG_HUB75_CLK_8MHZ)
   config.output_clock_speed = Hub75ClockSpeed::HZ_8M;
 #elif defined(CONFIG_HUB75_CLK_10MHZ)
   config.output_clock_speed = Hub75ClockSpeed::HZ_10M;
