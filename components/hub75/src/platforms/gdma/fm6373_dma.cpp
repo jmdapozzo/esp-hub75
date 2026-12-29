@@ -54,6 +54,11 @@ static constexpr uint32_t COLOR_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 static constexpr const char *FRAME_MEMORY = "internal RAM";
 #endif
 
+// A flash write blocks PSRAM for about 6 us at a time. The FIFO holds 64 samples and is refilled one
+// burst at a time, so with 32-byte bursts at least 48 are left: 6 us at 8 MHz. Larger bursts leave
+// fewer, and 16-byte ones are too slow when the CPU also uses PSRAM.
+static constexpr size_t PSRAM_BURST = 32;
+
 Fm6373Dma::Fm6373Dma(const Hub75Config &config)
     : GdmaDma(config),
       geometry_{config.panel_width, static_cast<uint16_t>(config.layout_rows * config.layout_cols)},
@@ -86,11 +91,16 @@ bool Fm6373Dma::validate_config() const {
   if (config_.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN || config_.scan_rate != 0) {
     ESP_LOGW(TAG, "Scan settings are ignored: FM6373 has its own pixel mapping");
   }
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+  if (actual_clock_hz() > 8000000) {
+    ESP_LOGW(TAG, "Flash writes can cause brief flashes on the display above 8 MHz with frame buffers in PSRAM");
+  }
+#endif
   return true;
 }
 
 bool Fm6373Dma::init() {
-  if (!validate_config() || !init_peripheral() || !allocate()) {
+  if (!validate_config() || !init_peripheral(PSRAM_BURST) || !allocate()) {
     return false;
   }
 

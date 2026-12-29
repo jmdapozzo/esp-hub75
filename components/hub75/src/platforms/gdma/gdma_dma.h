@@ -115,8 +115,9 @@ class GdmaDma : public PlatformDma {
  protected:
   // Shared with Fm6373Dma, which streams a different frame format through the same peripherals
 
-  // Set up LCD_CAM, the GPIO routing and the GDMA channel (no buffers, no transfer)
-  bool init_peripheral();
+  // Set up LCD_CAM, the GPIO routing and the GDMA channel (no buffers, no transfer).
+  // psram_burst: bytes per PSRAM access, 16, 32 or 64
+  bool init_peripheral(size_t psram_burst);
 
   // Start streaming from a descriptor chain
   void start_engine(const dma_descriptor_t *first);

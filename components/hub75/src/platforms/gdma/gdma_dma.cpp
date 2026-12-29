@@ -125,7 +125,7 @@ GdmaDma::GdmaDma(const Hub75Config &config)
 
 GdmaDma::~GdmaDma() { GdmaDma::shutdown(); }
 
-bool GdmaDma::init_peripheral() {
+bool GdmaDma::init_peripheral(size_t psram_burst) {
   ESP_LOGI(TAG, "Initializing LCD_CAM peripheral with GDMA...");
   ESP_LOGI(TAG, "Pin config: R1=%d G1=%d B1=%d R2=%d G2=%d B2=%d", config_.pins.r1, config_.pins.g1, config_.pins.b1,
            config_.pins.r2, config_.pins.g2, config_.pins.b2);
@@ -180,14 +180,13 @@ bool GdmaDma::init_peripheral() {
 
   // Configure external access explicitly, including encrypted PSRAM on S3.
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
-  gdma_transfer_config_t transfer_config = {
-      .max_data_burst_size = HUB75_EXTERNAL_FRAMEBUFFERS ? psram_burst_size(dma_width_) : 32u,
-      .access_ext_mem = HUB75_EXTERNAL_FRAMEBUFFERS != 0};
+  gdma_transfer_config_t transfer_config = {.max_data_burst_size = HUB75_EXTERNAL_FRAMEBUFFERS ? psram_burst : 32u,
+                                            .access_ext_mem = HUB75_EXTERNAL_FRAMEBUFFERS != 0};
   err = gdma_config_transfer(dma_chan_, &transfer_config);
 #else
   gdma_transfer_ability_t ability = {
       .sram_trans_align = 32,
-      .psram_trans_align = psram_burst_size(dma_width_),
+      .psram_trans_align = psram_burst,
   };
   err = gdma_set_transfer_ability(dma_chan_, &ability);
 #endif
@@ -212,7 +211,7 @@ bool GdmaDma::init_peripheral() {
 }
 
 bool GdmaDma::init() {
-  if (!init_peripheral()) {
+  if (!init_peripheral(psram_burst_size(dma_width_))) {
     return false;
   }
 

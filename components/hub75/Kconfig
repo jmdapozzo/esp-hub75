@@ -473,6 +473,7 @@ menu "HUB75 RGB LED Matrix Driver"
 
         choice HUB75_CLOCK_SPEED
             prompt "Output Clock Speed"
+            default HUB75_CLK_8MHZ if HUB75_DRIVER_FM6373 && HUB75_EXTERNAL_FRAMEBUFFERS
             default HUB75_CLK_10MHZ if HUB75_DRIVER_FM6373
             default HUB75_CLK_20MHZ
             help
