@@ -127,27 +127,35 @@ std::vector<uint16_t> draw(const fm6373::Geometry &g, int seed) {
   return s;
 }
 
+std::vector<uint16_t> with_header(const std::vector<uint16_t> &frame) {
+  std::vector<uint16_t> s(fm6373::HEADER_SAMPLES);
+  fm6373::build_header(s.data());
+  s.insert(s.end(), frame.begin(), frame.end());
+  return s;
+}
+
 // The control lines, whatever the pulse options are: LAT on the last clock of each latch period, OE high for
 // OE_CLOCKS up to it, and the row address changing ROW_LEAD_CLOCKS ahead of it
 void test_control_lines(const fm6373::Geometry &g) {
   const std::vector<uint16_t> s = draw(g, 0);
   const size_t period = g.latch_period();
   bool ok = true;
-  for (size_t i = fm6373::HEADER_SAMPLES; i < s.size(); i++) {
-    const size_t n = i - fm6373::HEADER_SAMPLES, latch = n / period, remaining = period - 1 - n % period;
+  for (size_t i = 0; i < s.size(); i++) {
+    const size_t latch = i / period, remaining = period - 1 - i % period;
     const size_t row = (remaining <= HUB75_FM6373_ROW_LEAD_CLOCKS ? latch : latch + 7) % 8;
     const uint16_t expected =
         row << 6 | (remaining == 0 ? guide::LAT : 0) | (remaining < HUB75_FM6373_OE_CLOCKS ? guide::OE : 0);
     ok = ok && (s[i] & ~0x3F) == expected;
   }
-  check(ok && s.size() == fm6373::HEADER_SAMPLES + 128 * period, "control lines", g.panels);
+  check(ok && s.size() == 128 * period, "control lines", g.panels);
 }
 
 void test_frame([[maybe_unused]] int panels) {
 #if HUB75_FM6373_OE_CLOCKS == 1 && HUB75_FM6373_ROW_LEAD_CLOCKS == 0  // The guide's timing
   const fm6373::Geometry g{64, uint16_t(panels)};
   const int w = panels * 64;
-  check(draw(g, 0) == guide::frame(panels, [&](int x, int y, int c) { return test_word(w - 1 - x, 31 - y, c); }),
+  check(with_header(draw(g, 0)) ==
+            guide::frame(panels, [&](int x, int y, int c) { return test_word(w - 1 - x, 31 - y, c); }),
         "frame differs from the guide", panels);
 #endif
 }
@@ -177,7 +185,9 @@ struct Desc {
 
 struct Rings {
   Rings(const fm6373::Geometry &geometry, size_t idle_clocks) : g(geometry), idle(idle_clocks) {
-    const size_t word = fm6373::config_word_samples(g);
+    const size_t word = fm6373::word_block_samples(g);
+    header.resize(fm6373::HEADER_SAMPLES);
+    fm6373::build_header(header.data());
     prefix.resize(fm6373::config_prefix_samples(g));
     words.resize(word * fm6373::CONFIG_COUNT);
     suffix.resize(fm6373::config_suffix_samples(g, idle));
@@ -185,7 +195,7 @@ struct Rings {
     for (size_t i = 0; i < fm6373::CONFIG_COUNT; i++)
       fm6373::build_config_word(g, words.data() + i * word, fm6373::CONFIG_WORDS[i]);
     fm6373::build_config_suffix(g, suffix.data(), idle);
-    const fm6373::ConfigBlocks blocks = {prefix.data(), words.data(), suffix.data(), idle};
+    const fm6373::SharedBlocks blocks = {header.data(), prefix.data(), words.data(), suffix.data(), idle};
     segment = fm6373::ring_segment_descriptors(g, idle);
     for (int i = 0; i < 2; i++) {
       frames[i] = draw(g, i * 10);
@@ -215,9 +225,24 @@ struct Rings {
 
   // What the chips must receive: 16 scan steps, the second 8 repeating the first
   std::vector<uint16_t> sent(int i) const {
-    std::vector<uint16_t> s = frames[i];
-    s.insert(s.end(), frames[i].begin() + fm6373::HEADER_SAMPLES, frames[i].end());
+    std::vector<uint16_t> s = with_header(frames[i]);
+    s.insert(s.end(), frames[i].begin(), frames[i].end());
     return s;
+  }
+
+  // Everything the DMA reads from PSRAM, relative to an aligned buffer: only whole bursts
+  bool whole_bursts() const {
+    auto aligned = [](const std::vector<uint16_t> &block, const Desc &d) {
+      const auto *data = static_cast<const uint16_t *>(d.buffer);
+      if (data < block.data() || data >= block.data() + block.size())
+        return true;
+      return (data - block.data()) * 2 % 64 == 0 && d.dw0.length % 64 == 0;
+    };
+    bool ok = frames[0].size() * 2 % 64 == 0;
+    for (const std::vector<Desc> *list : {&rings[0], &rings[1], &power_up})
+      for (const Desc &d : *list)
+        ok = ok && aligned(frames[0], d) && aligned(frames[1], d);
+    return ok;
   }
 
   void flip(int to) {
@@ -228,7 +253,7 @@ struct Rings {
 
   fm6373::Geometry g;
   size_t idle, segment;
-  std::vector<uint16_t> prefix, words, suffix, frames[2];
+  std::vector<uint16_t> header, prefix, words, suffix, frames[2];
   std::vector<Desc> rings[2], power_up;
 };
 
@@ -297,6 +322,9 @@ int main() {
       test_mapping({width, uint16_t(panels)});
     }
   }
+  for (uint16_t width : {uint16_t(16), uint16_t(48), uint16_t(64), uint16_t(128)})
+    for (int panels = 1; panels <= 4; panels++)
+      check(Rings({width, uint16_t(panels)}, 100).whole_bursts(), "PSRAM alignment", panels);
   test_lut();
   printf("FM6373 (OE %d clocks, row lead %d): %s\n", HUB75_FM6373_OE_CLOCKS, HUB75_FM6373_ROW_LEAD_CLOCKS,
          failures ? "FAILED" : "ok");

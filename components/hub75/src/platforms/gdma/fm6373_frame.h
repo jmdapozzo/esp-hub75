@@ -117,9 +117,8 @@ struct Geometry {
   constexpr size_t chips() const { return size_t{panels} * chips_per_band() * 2; }
   constexpr size_t latch_period() const { return chips() * WORD_BITS; }
   constexpr size_t words() const { return SCAN_STEPS * OUTPUTS * chips(); }  // Each holds an upper and a lower LED
-  constexpr size_t pass_samples() const { return words() * WORD_BITS; }
-  constexpr size_t frame_samples() const { return HEADER_SAMPLES + pass_samples(); }  // In memory: one pass
-  constexpr size_t sent_samples() const { return HEADER_SAMPLES + SCAN_PASSES * pass_samples(); }
+  constexpr size_t frame_samples() const { return words() * WORD_BITS; }     // In memory: one pass, without the header
+  constexpr size_t sent_samples() const { return HEADER_SAMPLES + SCAN_PASSES * frame_samples(); }
 };
 
 struct WordPosition {
@@ -170,16 +169,20 @@ inline void build_lut(uint16_t (&lut)[256], float level) {
 // Frame samples
 // ============================================================================
 
+// Fill s[0 .. HEADER_SAMPLES-1] with what starts every frame
+inline void build_header(uint16_t *s) {
+  *s++ = IDLE_ROW;
+  for (int i = 0; i < 3; i++) {
+    *s++ = IDLE_ROW | LAT;
+  }
+  for (int i = 0; i < 12; i++) {
+    *s++ = IDLE_ROW | OE;
+  }
+}
+
 // Fill s[0 .. frame_samples()-1] with a black frame: every control line, RGB = 0
 inline void build_blank_frame(const Geometry &g, uint16_t *s) {
   uint16_t row = IDLE_ROW;
-  *s++ = row;
-  for (int i = 0; i < 3; i++) {
-    *s++ = row | LAT;
-  }
-  for (int i = 0; i < 12; i++) {
-    *s++ = row | OE;
-  }
 
   // The row address advances on every latch, not on every scan step
   const size_t last = g.latch_period() - 1;
@@ -197,7 +200,7 @@ inline void build_blank_frame(const Geometry &g, uint16_t *s) {
 // Write one LED's grayscale words into a frame, most significant bit first
 __attribute__((always_inline)) inline void write_word(uint16_t *frame, WordPosition pos, uint16_t r, uint16_t g,
                                                       uint16_t b) {
-  uint16_t *s = frame + HEADER_SAMPLES + pos.word * WORD_BITS;
+  uint16_t *s = frame + pos.word * WORD_BITS;
   const int shift = pos.lower ? LOWER_SHIFT : 0;
   const uint16_t keep = ~(UPPER_RGB << shift);
   for (int bit = WORD_BITS - 1; bit >= 0; bit--) {
@@ -226,13 +229,24 @@ inline uint16_t *append_clocks(uint16_t *s, size_t count, uint16_t bits = 0) {
   return s;
 }
 
-// The same word into every chip of the chain, on all six lanes, LAT high on the last 5 clocks
-inline uint16_t *build_config_word(const Geometry &g, uint16_t *s, uint16_t word) {
-  for (size_t remaining = g.latch_period(); remaining-- > 0;) {
+// The same word into `count` clocks' worth of chips, on all six lanes. latch: LAT high on the last 5 clocks
+inline uint16_t *append_word(uint16_t *s, size_t count, uint16_t word, bool latch) {
+  for (size_t remaining = count; remaining-- > 0;) {
     const bool set = (word >> (remaining % WORD_BITS)) & 1;
-    *s++ = IDLE_ROW | (set ? ALL_RGB : 0) | (remaining < 5 ? LAT : 0);
+    *s++ = IDLE_ROW | (set ? ALL_RGB : 0) | (latch && remaining < 5 ? LAT : 0);
   }
   return s;
+}
+
+// Every panel of the chain gets the same samples, except for the latch in the last one. So a
+// register word is stored as one panel without the latch, then one panel with it, and the DMA
+// repeats the first.
+constexpr size_t word_panel_samples(const Geometry &g) { return g.latch_period() / g.panels; }
+constexpr size_t word_block_samples(const Geometry &g) { return 2 * word_panel_samples(g); }
+
+inline void build_config_word(const Geometry &g, uint16_t *s, uint16_t word) {
+  s = append_word(s, word_panel_samples(g), word, false);
+  append_word(s, word_panel_samples(g), word, true);
 }
 
 inline void build_config_prefix(const Geometry &g, uint16_t *s) {
@@ -243,19 +257,21 @@ inline void build_config_prefix(const Geometry &g, uint16_t *s) {
   s = append_clocks(s, 8 * g.chips());
   s = append_clocks(s, 14, LAT);
   s = append_clocks(s, 8 * g.chips());
-  s = build_config_word(g, s, 0x00AA);  // Unlock
-  build_config_word(g, s, 0x01AA);
+  s = append_word(s, g.latch_period(), 0x00AA, true);  // Unlock
+  append_word(s, g.latch_period(), 0x01AA, true);
 }
 
 inline void build_config_suffix(const Geometry &g, uint16_t *s, size_t idle_clocks) {
-  s = build_config_word(g, s, 0x0055);  // Lock
-  s = build_config_word(g, s, 0x0155);
+  s = append_word(s, g.latch_period(), 0x0055, true);  // Lock
+  s = append_word(s, g.latch_period(), 0x0155, true);
   append_clocks(s, 8 + idle_clocks);
 }
 
-struct ConfigBlocks {
+// The samples every ring shares
+struct SharedBlocks {
+  uint16_t *header;  // HEADER_SAMPLES
   uint16_t *prefix;
-  uint16_t *words;  // CONFIG_COUNT blocks of config_word_samples()
+  uint16_t *words;  // CONFIG_COUNT blocks of word_block_samples()
   uint16_t *suffix;
   size_t idle_clocks;
 };
@@ -268,16 +284,20 @@ struct ConfigBlocks {
 // word. The hardware loops through it, so the registers are refreshed (a panel plugged in
 // while running recovers) with no CPU work.
 
-constexpr size_t MAX_DESC_SAMPLES = 4092 / sizeof(uint16_t);
+// The frame may be in PSRAM. The DMA then needs every descriptor's address and length to be a
+// multiple of its burst size, so frames are split at multiples of the largest one. Everything
+// else has odd lengths and stays in internal RAM.
+constexpr size_t DMA_BURST_BYTES = 64;
+constexpr size_t MAX_DESC_SAMPLES = 4095 / DMA_BURST_BYTES * DMA_BURST_BYTES / sizeof(uint16_t);
 
 constexpr size_t descriptors_for(size_t samples) { return (samples + MAX_DESC_SAMPLES - 1) / MAX_DESC_SAMPLES; }
 constexpr size_t config_descriptors(const Geometry &g, size_t idle_clocks) {
-  return descriptors_for(config_prefix_samples(g)) + descriptors_for(config_word_samples(g)) +
+  return descriptors_for(config_prefix_samples(g)) + g.panels * descriptors_for(word_panel_samples(g)) +
          descriptors_for(config_suffix_samples(g, idle_clocks));
 }
 // Descriptors of one frame and its configuration word
 constexpr size_t ring_segment_descriptors(const Geometry &g, size_t idle_clocks) {
-  return descriptors_for(g.frame_samples()) + (SCAN_PASSES - 1) * descriptors_for(g.pass_samples()) +
+  return descriptors_for(HEADER_SAMPLES) + SCAN_PASSES * descriptors_for(g.frame_samples()) +
          config_descriptors(g, idle_clocks);
 }
 
@@ -298,29 +318,33 @@ template<typename Desc> Desc *append_descriptors(Desc *d, uint16_t *samples, siz
   return d;
 }
 
-template<typename Desc> Desc *append_config(Desc *d, const Geometry &g, const ConfigBlocks &config, size_t word_index) {
-  d = append_descriptors(d, config.prefix, config_prefix_samples(g));
-  d = append_descriptors(d, config.words + word_index * config_word_samples(g), config_word_samples(g));
-  return append_descriptors(d, config.suffix, config_suffix_samples(g, config.idle_clocks));
+template<typename Desc> Desc *append_config(Desc *d, const Geometry &g, const SharedBlocks &shared, size_t word_index) {
+  d = append_descriptors(d, shared.prefix, config_prefix_samples(g));
+  uint16_t *word = shared.words + word_index * word_block_samples(g);
+  for (int panel = 1; panel < g.panels; panel++) {
+    d = append_descriptors(d, word, word_panel_samples(g));
+  }
+  d = append_descriptors(d, word + word_panel_samples(g), word_panel_samples(g));
+  return append_descriptors(d, shared.suffix, config_suffix_samples(g, shared.idle_clocks));
 }
 
-template<typename Desc> void build_ring(Desc *ring, const Geometry &g, uint16_t *frame, const ConfigBlocks &config) {
+template<typename Desc> void build_ring(Desc *ring, const Geometry &g, uint16_t *frame, const SharedBlocks &shared) {
   Desc *d = ring;
   for (size_t i = 0; i < CONFIG_COUNT; i++) {
-    d = append_descriptors(d, frame, g.frame_samples());
-    for (int pass = 1; pass < SCAN_PASSES; pass++) {
-      d = append_descriptors(d, frame + HEADER_SAMPLES, g.pass_samples());
+    d = append_descriptors(d, shared.header, HEADER_SAMPLES);
+    for (int pass = 0; pass < SCAN_PASSES; pass++) {
+      d = append_descriptors(d, frame, g.frame_samples());
     }
-    d = append_config(d, g, config, i);
+    d = append_config(d, g, shared, i);
   }
   (d - 1)->next = ring;
 }
 
 // The whole configuration once, then on to `then`
-template<typename Desc> void build_power_up(Desc *list, const Geometry &g, const ConfigBlocks &config, Desc *then) {
+template<typename Desc> void build_power_up(Desc *list, const Geometry &g, const SharedBlocks &shared, Desc *then) {
   Desc *d = list;
   for (size_t i = 0; i < CONFIG_COUNT; i++) {
-    d = append_config(d, g, config, i);
+    d = append_config(d, g, shared, i);
   }
   (d - 1)->next = then;
 }

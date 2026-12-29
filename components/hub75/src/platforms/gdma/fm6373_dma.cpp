@@ -22,13 +22,37 @@
 #include <cstring>
 #include <utility>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_log.h>
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+#include <esp_attr.h>
+#include <soc/interrupts.h>
+#include <soc/lcd_cam_struct.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+#include <esp_cache.h>
+#else
+#include <rom/cache.h>
+#endif
+#endif
 
 static const char *const TAG = "Fm6373Dma";
 
 namespace hub75 {
 
 static constexpr uint32_t DMA_CAPS = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+
+// The large blocks: frames and colours. The configuration stays in internal RAM, because a starved
+// LCD adds a stray clock (resume_lcd()): harmless in a frame, but a wrong register value lasts
+// until its next turn.
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+static constexpr uint32_t FRAME_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;  // Older IDF: PSRAM has no MALLOC_CAP_DMA
+static constexpr uint32_t COLOR_CAPS = FRAME_CAPS;
+static constexpr const char *FRAME_MEMORY = "PSRAM";
+#else
+static constexpr uint32_t FRAME_CAPS = DMA_CAPS;
+static constexpr uint32_t COLOR_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+static constexpr const char *FRAME_MEMORY = "internal RAM";
+#endif
 
 Fm6373Dma::Fm6373Dma(const Hub75Config &config)
     : GdmaDma(config),
@@ -41,7 +65,7 @@ Fm6373Dma::Fm6373Dma(const Hub75Config &config)
 
 Fm6373Dma::~Fm6373Dma() {
   // ~GdmaDma releases the peripheral
-  GdmaDma::stop_transfer();
+  Fm6373Dma::stop_transfer();
   free_memory();
 }
 
@@ -62,9 +86,6 @@ bool Fm6373Dma::validate_config() const {
   if (config_.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN || config_.scan_rate != 0) {
     ESP_LOGW(TAG, "Scan settings are ignored: FM6373 has its own pixel mapping");
   }
-#if HUB75_EXTERNAL_FRAMEBUFFERS
-  ESP_LOGW(TAG, "External framebuffers are not supported with FM6373: using internal RAM");
-#endif
   return true;
 }
 
@@ -85,11 +106,46 @@ bool Fm6373Dma::init() {
   return true;
 }
 
+// Write cached data back to PSRAM, where the DMA reads it. Start and size: multiples of DMA_BURST_BYTES,
+// which covers every S3 cache line size.
+static void write_back(void *start, size_t bytes) {
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  const esp_err_t err = esp_cache_msync(start, bytes, 0);  // Cache to memory is the default direction
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Cache sync failed: %s", esp_err_to_name(err));
+  }
+#else
+  if (Cache_WriteBack_Addr(reinterpret_cast<uint32_t>(start), bytes) != 0) {
+    ESP_LOGW(TAG, "PSRAM cache writeback failed");
+  }
+#endif
+#else
+  (void) start;
+  (void) bytes;
+#endif
+}
+
+void Fm6373Dma::flush(int index, size_t first, size_t end) const {
+  constexpr size_t WORD_BYTES = fm6373::WORD_BITS * sizeof(uint16_t);
+  constexpr size_t MASK = fm6373::DMA_BURST_BYTES - 1;
+  const size_t from = first * WORD_BYTES & ~MASK;
+  const size_t to = (end * WORD_BYTES + MASK) & ~MASK;
+  write_back(reinterpret_cast<uint8_t *>(frames_[index]) + from, to - from);
+}
+
+void Fm6373Dma::flush_draw(size_t first, size_t end) const {
+  if (!config_.double_buffer) {
+    flush(active_, first, end);
+  }
+}
+
 bool Fm6373Dma::allocate() {
   const size_t prefix = fm6373::config_prefix_samples(geometry_);
-  const size_t word = fm6373::config_word_samples(geometry_);
+  const size_t word = fm6373::word_block_samples(geometry_);
+  const size_t words = fm6373::CONFIG_COUNT * word;
   const size_t suffix = fm6373::config_suffix_samples(geometry_, idle_clocks_);
-  const size_t config_bytes = (prefix + fm6373::CONFIG_COUNT * word + suffix) * sizeof(uint16_t);
+  const size_t shared_bytes = (fm6373::HEADER_SAMPLES + prefix + words + suffix) * sizeof(uint16_t);
   const size_t frame_bytes = geometry_.frame_samples() * sizeof(uint16_t);
   const size_t color_bytes = geometry_.words() * 2 * 3;
 
@@ -98,28 +154,32 @@ bool Fm6373Dma::allocate() {
 
   const int buffers = config_.double_buffer ? 2 : 1;
   const size_t ring_bytes = fm6373::CONFIG_COUNT * segment_ * sizeof(dma_descriptor_t);
-  ESP_LOGI(TAG, "Allocating %d x (%u frame + %u ring + %u color) + %u configuration bytes of internal RAM", buffers,
-           (unsigned) frame_bytes, (unsigned) ring_bytes, (unsigned) color_bytes,
-           (unsigned) (config_bytes + power_up_count_ * sizeof(dma_descriptor_t)));
+  const size_t power_up_bytes = power_up_count_ * sizeof(dma_descriptor_t);
+  const size_t frame_memory = buffers * (frame_bytes + color_bytes);
+  const size_t internal = buffers * ring_bytes + shared_bytes + power_up_bytes;
+  ESP_LOGI(TAG, "Allocating %u bytes for %d frame buffer(s) in %s and %u bytes for DMA control in internal RAM",
+           (unsigned) frame_memory, buffers, FRAME_MEMORY, (unsigned) internal);
 
-  config_samples_ = static_cast<uint16_t *>(heap_caps_malloc(config_bytes, DMA_CAPS));
-  power_up_ = static_cast<dma_descriptor_t *>(heap_caps_calloc(power_up_count_, sizeof(dma_descriptor_t), DMA_CAPS));
-  bool ok = config_samples_ && power_up_;
+  shared_samples_ = static_cast<uint16_t *>(heap_caps_malloc(shared_bytes, DMA_CAPS));
+  power_up_ = static_cast<dma_descriptor_t *>(heap_caps_calloc(1, power_up_bytes, DMA_CAPS));
+  bool ok = shared_samples_ && power_up_;
   for (int i = 0; i < buffers; i++) {
-    frames_[i] = static_cast<uint16_t *>(heap_caps_malloc(frame_bytes, DMA_CAPS));
-    colors_[i] = static_cast<uint8_t *>(heap_caps_calloc(1, color_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    frames_[i] = static_cast<uint16_t *>(heap_caps_aligned_alloc(fm6373::DMA_BURST_BYTES, frame_bytes, FRAME_CAPS));
+    colors_[i] = static_cast<uint8_t *>(heap_caps_calloc(1, color_bytes, COLOR_CAPS));
     rings_[i] = static_cast<dma_descriptor_t *>(heap_caps_calloc(1, ring_bytes, DMA_CAPS));
     ok = ok && frames_[i] && colors_[i] && rings_[i];
   }
   if (!ok) {
-    ESP_LOGE(TAG, "Not enough internal RAM (largest free DMA block: %u bytes)",
+    ESP_LOGE(TAG, "Not enough memory (largest free block: %u bytes of %s, %u bytes of internal DMA RAM)",
+             (unsigned) heap_caps_get_largest_free_block(FRAME_CAPS), FRAME_MEMORY,
              (unsigned) heap_caps_get_largest_free_block(DMA_CAPS));
     free_memory();
     return false;
   }
 
-  const fm6373::ConfigBlocks blocks = {config_samples_, config_samples_ + prefix,
-                                       config_samples_ + prefix + fm6373::CONFIG_COUNT * word, idle_clocks_};
+  uint16_t *const config = shared_samples_ + fm6373::HEADER_SAMPLES;
+  const fm6373::SharedBlocks blocks = {shared_samples_, config, config + prefix, config + prefix + words, idle_clocks_};
+  fm6373::build_header(blocks.header);
   fm6373::build_config_prefix(geometry_, blocks.prefix);
   for (size_t i = 0; i < fm6373::CONFIG_COUNT; i++) {
     fm6373::build_config_word(geometry_, blocks.words + i * word, fm6373::CONFIG_WORDS[i]);
@@ -147,11 +207,25 @@ void Fm6373Dma::free_memory() {
     colors_[i] = nullptr;
     rings_[i] = nullptr;
   }
-  heap_caps_free(config_samples_);
+  heap_caps_free(shared_samples_);
   heap_caps_free(power_up_);
-  config_samples_ = nullptr;
+  shared_samples_ = nullptr;
   power_up_ = nullptr;
 }
+
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+// Flash writes and erases block PSRAM. If that lasts long enough to empty the LCD's FIFO, the LCD
+// ends the transfer, but the DMA keeps its place: starting the LCD again carries on with the next
+// sample. Measured during continuous flash writes: a pause of about 3 us and one stray clock each
+// time (three with the dummy phase that the first start needs), so a few LEDs can be wrong until
+// the next frame. Runs from internal RAM, as the caches are off at that moment.
+static void IRAM_ATTR resume_lcd(void *) {
+  LCD_CAM.lc_dma_int_clr.lcd_trans_done_int_clr = 1;
+  LCD_CAM.lcd_user.lcd_dummy = 0;
+  LCD_CAM.lcd_user.lcd_update = 1;
+  LCD_CAM.lcd_user.lcd_start = 1;
+}
+#endif
 
 void Fm6373Dma::start_transfer() {
   if (!power_up_) {
@@ -159,10 +233,32 @@ void Fm6373Dma::start_transfer() {
     return;
   }
   start_engine(power_up_);
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+  if (!resume_isr_) {
+    const esp_err_t err =
+        esp_intr_alloc(ETS_LCD_CAM_INTR_SOURCE, ESP_INTR_FLAG_IRAM, resume_lcd, nullptr, &resume_isr_);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "No interrupt available (%s): a flash write can stop the display", esp_err_to_name(err));
+    }
+  }
+  LCD_CAM.lc_dma_int_ena.lcd_trans_done_int_ena = 1;
+#endif
   ESP_LOGI(TAG, "DMA stream started");
 }
 
+void Fm6373Dma::stop_transfer() {
+#if HUB75_EXTERNAL_FRAMEBUFFERS
+  LCD_CAM.lc_dma_int_ena.lcd_trans_done_int_ena = 0;  // Or it would start again
+  if (resume_isr_) {
+    esp_intr_free(resume_isr_);
+    resume_isr_ = nullptr;
+  }
+#endif
+  GdmaDma::stop_transfer();
+}
+
 void Fm6373Dma::shutdown() {
+  stop_transfer();
   GdmaDma::shutdown();  // Stops the DMA before its memory goes away
   free_memory();
 }
@@ -186,6 +282,7 @@ void Fm6373Dma::apply_brightness() {
         color += 3;
       }
     }
+    flush(i, 0, geometry_.words());
   }
 }
 
@@ -208,7 +305,7 @@ void Fm6373Dma::set_rotation(Hub75Rotation rotation) { rotation_ = rotation; }
 HUB75_IRAM bool Fm6373Dma::clip(uint16_t x, uint16_t y, uint16_t &w, uint16_t &h) const {
   const uint16_t width = RotationTransform::get_rotated_width(virtual_width_, virtual_height_, rotation_);
   const uint16_t height = RotationTransform::get_rotated_height(virtual_width_, virtual_height_, rotation_);
-  if (!frames_[active_] || x >= width || y >= height) {
+  if (!frames_[active_] || w == 0 || h == 0 || x >= width || y >= height) {
     return false;
   }
   w = std::min<uint16_t>(w, width - x);
@@ -237,24 +334,34 @@ HUB75_IRAM void Fm6373Dma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
   if (!buffer || !clip(x, y, w, h)) {
     return;
   }
+  size_t first = geometry_.words(), end = 0;
   for (uint16_t dy = 0; dy < h; dy++) {
     for (uint16_t dx = 0; dx < w; dx++) {
       uint8_t r = 0, g = 0, b = 0;
       extract_rgb888_from_format(buffer, dy * source_width + dx, format, color_order, big_endian, r, g, b);
-      put_pixel(map_pixel(x + dx, y + dy), r, g, b);
+      const fm6373::WordPosition pos = map_pixel(x + dx, y + dy);
+      put_pixel(pos, r, g, b);
+      first = std::min(first, pos.word);
+      end = std::max(end, pos.word + 1);
     }
   }
+  flush_draw(first, end);
 }
 
 HUB75_IRAM void Fm6373Dma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t r, uint8_t g, uint8_t b) {
   if (!clip(x, y, w, h)) {
     return;
   }
+  size_t first = geometry_.words(), end = 0;
   for (uint16_t dy = 0; dy < h; dy++) {
     for (uint16_t dx = 0; dx < w; dx++) {
-      put_pixel(map_pixel(x + dx, y + dy), r, g, b);
+      const fm6373::WordPosition pos = map_pixel(x + dx, y + dy);
+      put_pixel(pos, r, g, b);
+      first = std::min(first, pos.word);
+      end = std::max(end, pos.word + 1);
     }
   }
+  flush_draw(first, end);
 }
 
 void Fm6373Dma::clear() {
@@ -266,12 +373,14 @@ void Fm6373Dma::clear() {
     frame[i] &= ~fm6373::ALL_RGB;
   }
   std::memset(colors_[active_], 0, geometry_.words() * 2 * 3);
+  flush_draw(0, geometry_.words());
 }
 
 void Fm6373Dma::flip_buffer() {
   if (!rings_[1]) {
     return;
   }
+  flush(active_, 0, geometry_.words());
 
   // Close the new ring before anything leads into it, then lead the running one over.
   // The DMA moves at the next frame boundary and keeps its place in the configuration list.

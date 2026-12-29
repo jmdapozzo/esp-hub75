@@ -8,6 +8,7 @@
 
 #include "gdma_dma.h"
 #include "fm6373_frame.h"
+#include <esp_intr_alloc.h>
 
 namespace hub75 {
 
@@ -24,6 +25,7 @@ class Fm6373Dma final : public GdmaDma {
   bool init() override;
   void shutdown() override;
   void start_transfer() override;
+  void stop_transfer() override;
 
   void set_basis_brightness(uint8_t brightness) override;
   void set_intensity(float intensity) override;
@@ -39,6 +41,11 @@ class Fm6373Dma final : public GdmaDma {
   bool validate_config() const;
   bool allocate();
   void free_memory();
+
+  // Make drawn words [first, end) visible to the DMA (PSRAM only)
+  void flush(int index, size_t first, size_t end) const;
+  // The same after a draw. With double buffering, flip_buffer() does it once for all draws.
+  void flush_draw(size_t first, size_t end) const;
 
   // Rebuild the grayscale table and re-encode what is on display
   void apply_brightness();
@@ -67,7 +74,9 @@ class Fm6373Dma final : public GdmaDma {
   int front_ = 0;
   int active_ = 0;
 
-  uint16_t *config_samples_ = nullptr;  // Holds all configuration blocks
+  intr_handle_t resume_isr_ = nullptr;  // PSRAM only: restarts the LCD after a flash write starved it
+
+  uint16_t *shared_samples_ = nullptr;  // The frame header and all configuration blocks
   dma_descriptor_t *power_up_ = nullptr;
   size_t power_up_count_ = 0;
   size_t segment_ = 0;  // Descriptors per frame + configuration word

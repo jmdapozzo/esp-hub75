@@ -313,7 +313,7 @@ menu "HUB75 RGB LED Matrix Driver"
 
                     For 32-pixel-high panels with 1/8 row addressing, such as
                     P4-2121-64x32-16S. The scan, bit depth and latch blanking
-                    settings do not apply. Framebuffers stay in internal RAM.
+                    settings do not apply.
 
                     See docs/FM6373.md.
         endchoice
