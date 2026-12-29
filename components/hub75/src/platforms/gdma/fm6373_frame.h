@@ -211,6 +211,131 @@ __attribute__((always_inline)) inline void write_word(uint16_t *frame, WordPosit
 }
 
 // ============================================================================
+// Whole frames
+// ============================================================================
+//
+// Writing pixel by pixel jumps around the frame and transforms every coordinate. A whole image is
+// faster in shift order, both LEDs of a word at once. The 16 outputs of a chip are neighbours in a
+// line of the image whatever the layout and rotation are, so a start and a step describe them all.
+
+struct SourceRun {
+  int32_t start;  // Image index (y * width + x) of output 0
+  int32_t step;   // From one output to the next
+};
+
+constexpr size_t source_run_count(const Geometry &g) { return SCAN_STEPS * g.chips() * 2; }
+
+// Fill runs[0 .. source_run_count()-1]. map(x, y): the WordPosition of an image pixel, as draws use it.
+template<typename Map>
+void build_source_runs(const Geometry &g, SourceRun *runs, uint16_t width, uint16_t height, Map map) {
+  const auto run_of = [&](WordPosition pos) -> SourceRun & {
+    const size_t scan = pos.word / (OUTPUTS * g.chips());
+    return runs[(scan * g.chips() + pos.word % g.chips()) * 2 + pos.lower];
+  };
+  for (const size_t output : {0, 1}) {
+    for (uint16_t y = 0; y < height; y++) {
+      for (uint16_t x = 0; x < width; x++) {
+        const WordPosition pos = map(x, y);
+        if (pos.word / g.chips() % OUTPUTS != output) {
+          continue;
+        }
+        const int32_t index = int32_t{y} * width + x;
+        SourceRun &run = run_of(pos);
+        if (output == 0) {
+          run.start = index;
+        } else {
+          run.step = index - run.start;
+        }
+      }
+    }
+  }
+}
+
+// SPREAD[n]: bit 3 of n in byte 0, down to bit 0 in byte 3, the order in which they are sent
+struct SpreadTable {
+  uint32_t nibble[16];
+};
+constexpr SpreadTable make_spread_table() {
+  SpreadTable t{};
+  for (uint32_t n = 0; n < 16; n++) {
+    t.nibble[n] = (n >> 3 & 1) | (n >> 2 & 1) << 8 | (n >> 1 & 1) << 16 | (n & 1) << 24;
+  }
+  return t;
+}
+
+// Write the grayscale words of both LEDs of a word: the same samples as two write_word() calls.
+// s: the word's first sample, 4-byte aligned. levels: R1 G1 B1 R2 G2 B2
+__attribute__((always_inline)) inline void write_word_pair(uint16_t *s, const uint16_t (&levels)[6],
+                                                           const SpreadTable &spread) {
+  constexpr uint32_t KEEP = ~(uint32_t{ALL_RGB} << 16 | ALL_RGB);
+  auto *out = reinterpret_cast<uint32_t *>(s);
+  for (int shift = WORD_BITS - 4; shift >= 0; shift -= 4) {
+    uint32_t rgb = 0;  // Four samples, one per byte
+    for (int lane = 0; lane < 6; lane++) {
+      rgb |= spread.nibble[levels[lane] >> shift & 0xF] << lane;
+    }
+    out[0] = (out[0] & KEEP) | (rgb & 0xFF) | (rgb & 0xFF00) << 8;
+    out[1] = (out[1] & KEEP) | (rgb >> 16 & 0xFF) | (rgb >> 24) << 16;
+    out += 2;
+  }
+}
+
+// Write a whole frame from 8-bit colours in shift order (6 bytes per word)
+inline void write_frame(const Geometry &g, uint16_t *frame, const uint8_t *colors, const uint16_t (&lut)[256],
+                        const SpreadTable &spread) {
+  const size_t words = g.words();
+  for (size_t word = 0; word < words; word++) {
+    const uint16_t levels[6] = {lut[colors[0]], lut[colors[1]], lut[colors[2]],
+                                lut[colors[3]], lut[colors[4]], lut[colors[5]]};
+    write_word_pair(frame, levels, spread);
+    frame += WORD_BITS;
+    colors += 6;
+  }
+}
+
+struct WordRange {
+  size_t first;
+  size_t end;  // Not included. first >= end: empty
+};
+
+// Draw a whole image. colors: what the frame shows now, updated. Only words that change are written,
+// so moving a small object costs much less than a full redraw. Returns the range written.
+// read(index, rgb): an image pixel's 8-bit colour
+template<typename Read>
+__attribute__((always_inline)) inline WordRange draw_image(const Geometry &g, const SourceRun *runs, uint16_t *frame,
+                                                           uint8_t *colors, const uint16_t (&lut)[256],
+                                                           const SpreadTable &spread, Read read) {
+  const size_t chips = g.chips();
+  WordRange written = {g.words(), 0};
+  size_t word = 0;
+  for (int scan = 0; scan < SCAN_STEPS; scan++) {
+    for (int output = 0; output < OUTPUTS; output++) {
+      for (const SourceRun *run = runs; run < runs + chips * 2; run += 2) {
+        uint8_t c[6] = {};
+        read(run[0].start + output * run[0].step, c);
+        read(run[1].start + output * run[1].step, c + 3);
+        uint8_t *old = colors + word * 6;
+        if (((c[0] ^ old[0]) | (c[1] ^ old[1]) | (c[2] ^ old[2]) | (c[3] ^ old[3]) | (c[4] ^ old[4]) |
+             (c[5] ^ old[5])) != 0) {
+          for (int i = 0; i < 6; i++) {
+            old[i] = c[i];
+          }
+          const uint16_t levels[6] = {lut[c[0]], lut[c[1]], lut[c[2]], lut[c[3]], lut[c[4]], lut[c[5]]};
+          write_word_pair(frame + word * WORD_BITS, levels, spread);
+          if (written.end == 0) {
+            written.first = word;
+          }
+          written.end = word + 1;
+        }
+        word++;
+      }
+    }
+    runs += chips * 2;
+  }
+  return written;
+}
+
+// ============================================================================
 // Configuration block: prefix, one register word, suffix
 // ============================================================================
 

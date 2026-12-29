@@ -63,6 +63,8 @@ elseif(CONFIG_IDF_TARGET_ESP32S3)
         "src/platforms/gdma/gdma_dma.cpp"
         "src/platforms/gdma/fm6373_dma.cpp"
     )
+    # Encoding a whole image takes long enough at -Og or -Os to slow down animations.
+    set_source_files_properties("src/platforms/gdma/fm6373_dma.cpp" PROPERTIES COMPILE_OPTIONS "-O2")
 elseif(CONFIG_IDF_TARGET_ESP32P4)
     # PARLIO hardware loop transmission
     target_sources(${COMPONENT_LIB} PRIVATE

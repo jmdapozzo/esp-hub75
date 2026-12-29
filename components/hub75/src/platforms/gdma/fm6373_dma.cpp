@@ -24,6 +24,10 @@
 #include <esp_heap_caps.h>
 #include <esp_idf_version.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <soc/gdma_struct.h>
 #if HUB75_EXTERNAL_FRAMEBUFFERS
 #include <esp_attr.h>
 #include <soc/interrupts.h>
@@ -58,6 +62,12 @@ static constexpr const char *FRAME_MEMORY = "internal RAM";
 // burst at a time, so with 32-byte bursts at least 48 are left: 6 us at 8 MHz. Larger bursts leave
 // fewer, and 16-byte ones are too slow when the CPU also uses PSRAM.
 static constexpr size_t PSRAM_BURST = 32;
+
+// The LCD's number in the GDMA channel registers. Its name and header depend on the IDF version.
+static constexpr uint32_t GDMA_LCD_PERIPHERAL = 5;
+
+// Longer than any frame or the power-up configuration, for a DMA that is not running
+static constexpr int64_t FLIP_TIMEOUT_US = 200000;
 
 Fm6373Dma::Fm6373Dma(const Hub75Config &config)
     : GdmaDma(config),
@@ -145,7 +155,7 @@ void Fm6373Dma::flush(int index, size_t first, size_t end) const {
 }
 
 void Fm6373Dma::flush_draw(size_t first, size_t end) const {
-  if (!config_.double_buffer) {
+  if (!config_.double_buffer && first < end) {
     flush(active_, first, end);
   }
 }
@@ -166,13 +176,15 @@ bool Fm6373Dma::allocate() {
   const size_t ring_bytes = fm6373::CONFIG_COUNT * segment_ * sizeof(dma_descriptor_t);
   const size_t power_up_bytes = power_up_count_ * sizeof(dma_descriptor_t);
   const size_t frame_memory = buffers * (frame_bytes + color_bytes);
-  const size_t internal = buffers * ring_bytes + shared_bytes + power_up_bytes;
-  ESP_LOGI(TAG, "Allocating %u bytes for %d frame buffer(s) in %s and %u bytes for DMA control in internal RAM",
+  const size_t run_bytes = fm6373::source_run_count(geometry_) * sizeof(fm6373::SourceRun);
+  const size_t internal = buffers * ring_bytes + shared_bytes + power_up_bytes + run_bytes;
+  ESP_LOGI(TAG, "Allocating %u bytes for %d frame buffer(s) in %s and %u bytes for control data in internal RAM",
            (unsigned) frame_memory, buffers, FRAME_MEMORY, (unsigned) internal);
 
   shared_samples_ = static_cast<uint16_t *>(heap_caps_malloc(shared_bytes, DMA_CAPS));
   power_up_ = static_cast<dma_descriptor_t *>(heap_caps_calloc(1, power_up_bytes, DMA_CAPS));
-  bool ok = shared_samples_ && power_up_;
+  source_runs_ = static_cast<fm6373::SourceRun *>(heap_caps_malloc(run_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  bool ok = shared_samples_ && power_up_ && source_runs_;
   for (int i = 0; i < buffers; i++) {
     frames_[i] = static_cast<uint16_t *>(heap_caps_aligned_alloc(fm6373::DMA_BURST_BYTES, frame_bytes, FRAME_CAPS));
     colors_[i] = static_cast<uint8_t *>(heap_caps_calloc(1, color_bytes, COLOR_CAPS));
@@ -204,6 +216,7 @@ bool Fm6373Dma::allocate() {
   active_ = buffers - 1;
   fm6373::build_power_up(power_up_, geometry_, blocks, rings_[front_]);
 
+  update_source_runs();
   apply_brightness();
   return true;
 }
@@ -219,8 +232,11 @@ void Fm6373Dma::free_memory() {
   }
   heap_caps_free(shared_samples_);
   heap_caps_free(power_up_);
+  heap_caps_free(source_runs_);
   shared_samples_ = nullptr;
   power_up_ = nullptr;
+  source_runs_ = nullptr;
+  flip_pending_ = false;
 }
 
 #if HUB75_EXTERNAL_FRAMEBUFFERS
@@ -285,13 +301,7 @@ void Fm6373Dma::apply_brightness() {
     if (!frames_[i]) {
       continue;
     }
-    const uint8_t *color = colors_[i];
-    for (size_t word = 0; word < geometry_.words(); word++) {
-      for (bool lower : {false, true}) {
-        fm6373::write_word(frames_[i], {word, lower}, lut_[color[0]], lut_[color[1]], lut_[color[2]]);
-        color += 3;
-      }
-    }
+    fm6373::write_frame(geometry_, frames_[i], colors_[i], lut_, spread_);
     flush(i, 0, geometry_.words());
   }
 }
@@ -306,7 +316,20 @@ void Fm6373Dma::set_intensity(float intensity) {
   apply_brightness();
 }
 
-void Fm6373Dma::set_rotation(Hub75Rotation rotation) { rotation_ = rotation; }
+void Fm6373Dma::set_rotation(Hub75Rotation rotation) {
+  rotation_ = rotation;
+  update_source_runs();
+}
+
+void Fm6373Dma::update_source_runs() {
+  if (!source_runs_) {
+    return;
+  }
+  const uint16_t width = RotationTransform::get_rotated_width(virtual_width_, virtual_height_, rotation_);
+  const uint16_t height = RotationTransform::get_rotated_height(virtual_width_, virtual_height_, rotation_);
+  fm6373::build_source_runs(geometry_, source_runs_, width, height,
+                            [this](uint16_t x, uint16_t y) { return map_pixel(x, y); });
+}
 
 // ============================================================================
 // Drawing
@@ -344,6 +367,24 @@ HUB75_IRAM void Fm6373Dma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
   if (!buffer || !clip(x, y, w, h)) {
     return;
   }
+  wait_for_flip();
+
+  if (source_width == w && size_t{w} * h == geometry_.words() * 2) {  // The whole display
+    // A separate copy of the loop for the most common format, so it does not test the format for each pixel
+    const auto draw = [&](Hub75PixelFormat f, bool big) __attribute__((always_inline)) {
+      return fm6373::draw_image(geometry_, source_runs_, frames_[active_], colors_[active_], lut_, spread_,
+                                [&](size_t index, uint8_t *rgb) __attribute__((always_inline)) {
+                                  extract_rgb888_from_format(buffer, index, f, color_order, big, rgb[0], rgb[1],
+                                                             rgb[2]);
+                                });
+    };
+    const fm6373::WordRange written = format == Hub75PixelFormat::RGB565 && !big_endian
+                                          ? draw(Hub75PixelFormat::RGB565, false)
+                                          : draw(format, big_endian);
+    flush_draw(written.first, written.end);
+    return;
+  }
+
   size_t first = geometry_.words(), end = 0;
   for (uint16_t dy = 0; dy < h; dy++) {
     for (uint16_t dx = 0; dx < w; dx++) {
@@ -362,6 +403,7 @@ HUB75_IRAM void Fm6373Dma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, 
   if (!clip(x, y, w, h)) {
     return;
   }
+  wait_for_flip();
   size_t first = geometry_.words(), end = 0;
   for (uint16_t dy = 0; dy < h; dy++) {
     for (uint16_t dx = 0; dx < w; dx++) {
@@ -379,6 +421,7 @@ void Fm6373Dma::clear() {
   if (!frame) {
     return;
   }
+  wait_for_flip();
   for (size_t i = 0; i < geometry_.frame_samples(); i++) {
     frame[i] &= ~fm6373::ALL_RGB;
   }
@@ -386,10 +429,34 @@ void Fm6373Dma::clear() {
   flush_draw(0, geometry_.words());
 }
 
+bool Fm6373Dma::is_front_playing() const {
+  for (const auto &channel : GDMA.channel) {
+    if (channel.out.peri_sel.sel == GDMA_LCD_PERIPHERAL) {
+      const auto current = static_cast<uintptr_t>(channel.out.dscr_bf0);  // The descriptor being sent
+      const auto ring = reinterpret_cast<uintptr_t>(rings_[front_]);
+      return current >= ring && current < ring + fm6373::CONFIG_COUNT * segment_ * sizeof(dma_descriptor_t);
+    }
+  }
+  return true;
+}
+
+// A flip takes effect at the end of the running frame. Drawing before that would show on the display.
+void Fm6373Dma::wait_for_flip() {
+  if (!flip_pending_) {
+    return;
+  }
+  const int64_t deadline = esp_timer_get_time() + FLIP_TIMEOUT_US;
+  while (!is_front_playing() && esp_timer_get_time() < deadline) {
+    vTaskDelay(1);
+  }
+  flip_pending_ = false;
+}
+
 void Fm6373Dma::flip_buffer() {
   if (!rings_[1]) {
     return;
   }
+  wait_for_flip();
   flush(active_, 0, geometry_.words());
 
   // Close the new ring before anything leads into it, then lead the running one over.
@@ -400,6 +467,7 @@ void Fm6373Dma::flip_buffer() {
   power_up_[power_up_count_ - 1].next = rings_[active_];
 
   std::swap(front_, active_);
+  flip_pending_ = true;
 }
 
 }  // namespace hub75

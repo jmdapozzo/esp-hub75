@@ -42,6 +42,13 @@ class Fm6373Dma final : public GdmaDma {
   bool allocate();
   void free_memory();
 
+  // Double buffering: wait until the DMA has left the buffer that flip_buffer() took off the display
+  void wait_for_flip();
+  bool is_front_playing() const;
+
+  // Rebuild source_runs_ for the current rotation
+  void update_source_runs();
+
   // Make drawn words [first, end) visible to the DMA (PSRAM only)
   void flush(int index, size_t first, size_t end) const;
   // The same after a draw. With double buffering, flip_buffer() does it once for all draws.
@@ -73,6 +80,11 @@ class Fm6373Dma final : public GdmaDma {
   dma_descriptor_t *rings_[2] = {nullptr, nullptr};
   int front_ = 0;
   int active_ = 0;
+  bool flip_pending_ = false;
+
+  // For whole-image draws, in internal RAM
+  fm6373::SourceRun *source_runs_ = nullptr;
+  const fm6373::SpreadTable spread_ = fm6373::make_spread_table();
 
   intr_handle_t resume_isr_ = nullptr;  // PSRAM only: restarts the LCD after a flash write starved it
 

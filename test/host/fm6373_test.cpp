@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <vector>
 
+#include "panels/panel_layout.h"
+#include "panels/rotation.h"
 #include "platforms/gdma/fm6373_frame.h"
 
 using namespace hub75;
@@ -311,6 +313,65 @@ void test_lut() {
   check(ok, "grayscale table", 0);
 }
 
+// A whole image drawn in shift order must give the same frame as one pixel at a time, for every layout and rotation
+void test_whole_image(uint16_t panel_width, uint16_t rows, uint16_t cols, Hub75PanelLayout layout,
+                      Hub75Rotation rotation) {
+  const fm6373::Geometry g{panel_width, uint16_t(rows * cols)};
+  const uint16_t phys_w = panel_width * cols, phys_h = 32 * rows;
+  const uint16_t w = RotationTransform::get_rotated_width(phys_w, phys_h, rotation);
+  const uint16_t h = RotationTransform::get_rotated_height(phys_w, phys_h, rotation);
+  const auto map = [&](uint16_t x, uint16_t y) {
+    Coords c = RotationTransform::apply({x, y}, rotation, phys_w, phys_h);
+    c = PanelLayoutRemap::remap(c, layout, panel_width, 32, rows, cols);
+    return fm6373::locate(g, c.x, c.y);
+  };
+  uint16_t lut[256];
+  for (int v = 0; v < 256; v++)
+    lut[v] = test_word(v, 3, 5);  // Every bit in use, unlike the real table
+  std::vector<uint8_t> image(size_t(w) * h * 3);
+  for (size_t i = 0; i < image.size(); i++)
+    image[i] = test_word(i, i >> 9, 1) >> 4;
+
+  std::vector<uint16_t> expected(g.frame_samples()), frame;
+  fm6373::build_blank_frame(g, expected.data());
+  frame = expected;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      const uint8_t *p = &image[(size_t(y) * w + x) * 3];
+      fm6373::write_word(expected.data(), map(x, y), lut[p[0]], lut[p[1]], lut[p[2]]);
+    }
+
+  std::vector<fm6373::SourceRun> runs(fm6373::source_run_count(g));
+  fm6373::build_source_runs(g, runs.data(), w, h, map);
+  std::vector<uint8_t> colors(g.words() * 6);
+  bool in_range = true;
+  const auto spread = fm6373::make_spread_table();
+  const auto draw = [&] {
+    return fm6373::draw_image(g, runs.data(), frame.data(), colors.data(), lut, spread, [&](size_t i, uint8_t *rgb) {
+      in_range = in_range && i < size_t(w) * h;
+      for (int c = 0; c < 3 && in_range; c++)
+        rgb[c] = image[i * 3 + c];
+    });
+  };
+  // The frame must match its colours before the first draw
+  fm6373::write_frame(g, frame.data(), colors.data(), lut, spread);
+  draw();
+  check(in_range && frame == expected, "whole image", g.panels);
+
+  // The same image again writes nothing, and one changed pixel writes one word
+  fm6373::WordRange written = draw();
+  check(written.first >= written.end, "unchanged image", g.panels);
+  const int x = w / 3, y = h / 2;
+  uint8_t *p = &image[(size_t(y) * w + x) * 3];
+  p[1] ^= 0xFF;
+  fm6373::write_word(expected.data(), map(x, y), lut[p[0]], lut[p[1]], lut[p[2]]);
+  written = draw();
+  check(frame == expected && written.first == map(x, y).word && written.end == written.first + 1, "one changed pixel",
+        g.panels);
+  fm6373::write_frame(g, frame.data(), colors.data(), lut, spread);
+  check(frame == expected, "colours kept", g.panels);
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +386,14 @@ int main() {
   for (uint16_t width : {uint16_t(16), uint16_t(48), uint16_t(64), uint16_t(128)})
     for (int panels = 1; panels <= 4; panels++)
       check(Rings({width, uint16_t(panels)}, 100).whole_bursts(), "PSRAM alignment", panels);
+  for (int layout = int(Hub75PanelLayout::HORIZONTAL); layout <= int(Hub75PanelLayout::BOTTOM_RIGHT_UP_ZIGZAG);
+       layout++)
+    for (Hub75Rotation rotation :
+         {Hub75Rotation::ROTATE_0, Hub75Rotation::ROTATE_90, Hub75Rotation::ROTATE_180, Hub75Rotation::ROTATE_270})
+      for (uint16_t width : {uint16_t(16), uint16_t(64)})
+        for (uint16_t rows = 1; rows <= (layout == int(Hub75PanelLayout::HORIZONTAL) ? 1 : 3); rows++)
+          for (uint16_t cols = 1; cols <= 3; cols++)
+            test_whole_image(width, rows, cols, Hub75PanelLayout(layout), rotation);
   test_lut();
   printf("FM6373 (OE %d clocks, row lead %d): %s\n", HUB75_FM6373_OE_CLOCKS, HUB75_FM6373_ROW_LEAD_CLOCKS,
          failures ? "FAILED" : "ok");
